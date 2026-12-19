@@ -68,6 +68,21 @@ impl PendingUtxos {
         }
     }
 
+    /// Answers the pending UTXO requests that `find_utxo` has an output for.
+    pub fn respond_with(
+        &mut self,
+        find_utxo: impl Fn(&transparent::OutPoint) -> Option<transparent::Utxo>,
+    ) {
+        let found: Vec<_> = self
+            .0
+            .keys()
+            .filter_map(|outpoint| Some((*outpoint, find_utxo(outpoint)?)))
+            .collect();
+        for (outpoint, utxo) in found {
+            self.respond(&outpoint, utxo);
+        }
+    }
+
     /// Scan the set of waiting utxo requests for channels where all receivers
     /// have been dropped and remove the corresponding sender.
     pub fn prune(&mut self) {

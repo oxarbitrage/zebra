@@ -865,6 +865,7 @@ impl StateService {
         use tokio::sync::mpsc::error::TryRecvError;
 
         let mut rejected_hashes = Vec::new();
+        let mut reconsidered_hashes = Vec::new();
 
         loop {
             match self.non_finalized_rejected_receiver.try_recv() {
@@ -879,6 +880,7 @@ impl StateService {
                         .remove_all(std::mem::take(&mut rejected_hashes));
                     self.non_finalized_block_write_sent_hashes
                         .add_reconsidered(hash, height);
+                    reconsidered_hashes.push(hash);
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
@@ -893,6 +895,20 @@ impl StateService {
 
         self.non_finalized_block_write_sent_hashes
             .remove_all(rejected_hashes);
+
+        if reconsidered_hashes.is_empty() {
+            return;
+        }
+
+        // Requests can be waiting for the outputs of the reconsidered blocks.
+        let non_finalized_state = self.read_service.latest_non_finalized_state();
+        self.pending_utxos
+            .respond_with(|outpoint| non_finalized_state.any_utxo(outpoint));
+
+        // Blocks that arrived while their parent was invalidated are still queued.
+        for hash in reconsidered_hashes {
+            self.send_ready_non_finalized_queued(hash);
+        }
     }
 
     /// Drops all finalized state queue blocks, and sends an error on their result channels.
