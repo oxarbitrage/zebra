@@ -12,7 +12,7 @@ use std::{
 use indexmap::IndexMap;
 use tokio::sync::watch;
 use zebra_chain::{
-    block::{self, Block, Hash, Height},
+    block::{self, Block, Hash},
     parameters::{Network, ShieldedPoolFreezes},
     sprout::{self},
     transparent,
@@ -64,7 +64,7 @@ pub struct NonFinalizedState {
 
     /// Blocks that have been invalidated in, and removed from, the non finalized
     /// state.
-    invalidated_blocks: IndexMap<Height, Arc<Vec<ContextuallyVerifiedBlock>>>,
+    invalidated_blocks: IndexMap<block::Hash, Arc<Vec<ContextuallyVerifiedBlock>>>,
 
     /// Note commitment trees that were computed before the commit of the block they belong to.
     ///
@@ -527,7 +527,7 @@ impl NonFinalizedState {
 
         // Remove all invalidated_blocks at or below the finalized height
         self.invalidated_blocks
-            .retain(|height, _blocks| *height >= best_chain_root.height);
+            .retain(|_hash, blocks| blocks[0].height >= best_chain_root.height);
 
         self.update_metrics_for_chains();
 
@@ -644,6 +644,16 @@ impl NonFinalizedState {
                 .invalidate_block(block_hash)
                 .expect("already checked that chain contains hash");
 
+            // Every chain with the block is dropped, but only this chain's blocks are recorded.
+            let height = invalidated_blocks.first().expect("has the block").height;
+            let dropped_hashes: HashSet<_> = self
+                .chain_set
+                .iter()
+                .filter(|chain| chain.contains_block_hash(block_hash))
+                .flat_map(|chain| chain.blocks.range(height..).map(|(_, block)| block.hash))
+                .collect();
+            self.evicted_block_hashes.extend(dropped_hashes);
+
             // Add the new chain fork or updated chain to the set of recent chains, and
             // remove the chain containing the hash of the block from chain set
             self.insert_with(Arc::new(new_chain), |chain_set| {
@@ -659,15 +669,8 @@ impl NonFinalizedState {
         self.evicted_block_hashes
             .extend(invalidated_blocks.iter().map(|block| block.hash));
 
-        // TODO: Allow for invalidating multiple block hashes at a given height (#9552).
-        self.invalidated_blocks.insert(
-            invalidated_blocks
-                .first()
-                .expect("should not be empty")
-                .clone()
-                .height,
-            Arc::new(invalidated_blocks),
-        );
+        self.invalidated_blocks
+            .insert(block_hash, Arc::new(invalidated_blocks));
 
         while self.invalidated_blocks.len() > MAX_INVALIDATED_BLOCKS {
             self.invalidated_blocks.shift_remove_index(0);
@@ -691,16 +694,10 @@ impl NonFinalizedState {
         // Locate the record but keep it live until replay succeeds, so a
         // recoverable error can't lose it; it is `shift_remove`d atomically with
         // the insert below.
-        let (height, invalidated_blocks) = self
+        let invalidated_blocks = self
             .invalidated_blocks
-            .iter()
-            .find_map(|(height, blocks)| {
-                if blocks.first()?.hash == block_hash {
-                    Some((*height, (**blocks).clone()))
-                } else {
-                    None
-                }
-            })
+            .get(&block_hash)
+            .map(|blocks| (**blocks).clone())
             .ok_or(ReconsiderError::MissingInvalidatedBlock(block_hash))?;
 
         let invalidated_block_hashes = invalidated_blocks
@@ -748,13 +745,13 @@ impl NonFinalizedState {
         // All fallible steps have succeeded; remove the invalidation record
         // atomically with installing the restored chain so a failed attempt
         // does not destroy the record.
-        self.invalidated_blocks.shift_remove(&height);
+        self.invalidated_blocks.shift_remove(&block_hash);
 
         // Only track invalidated_blocks that are not yet finalized. Once blocks are finalized (below the best_chain_root_height)
         // we can discard the block.
         if let Some(best_chain_root_height) = finalized_state.finalized_tip_height() {
             self.invalidated_blocks
-                .retain(|height, _blocks| *height >= best_chain_root_height);
+                .retain(|_hash, blocks| blocks[0].height >= best_chain_root_height);
         }
 
         self.insert_with(Arc::new(modified_chain), |chain_set| {
@@ -1311,7 +1308,7 @@ impl NonFinalizedState {
     }
 
     /// Return the invalidated blocks.
-    pub fn invalidated_blocks(&self) -> IndexMap<Height, Arc<Vec<ContextuallyVerifiedBlock>>> {
+    pub fn invalidated_blocks(&self) -> IndexMap<block::Hash, Arc<Vec<ContextuallyVerifiedBlock>>> {
         self.invalidated_blocks.clone()
     }
 
